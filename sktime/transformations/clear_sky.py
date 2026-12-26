@@ -11,6 +11,10 @@ from sktime.transformations.base import BaseTransformer
 # todo: update function?
 # todo: clock changes, time-zone aware index, milliseconds?
 
+# maximum number of weights processed at once, per job
+# bounds memory use, and is small enough to stay in CPU cache, larger is slower
+_MAX_CHUNK_ELEMENTS = 2**16
+
 
 class ClearSky(BaseTransformer):
     """Clear sky transformer for solar data.
@@ -157,26 +161,34 @@ class ClearSky(BaseTransformer):
         yday = pd.RangeIndex(start=1, stop=367)
         indx = pd.MultiIndex.from_product([yday, tod], names=["yday", "tod"])
 
-        # set up parallel function and backend
+        # kernel weights repeat, compute once per unique day-of-year and time-of-day
+        yday_unique, yday_codes = np.unique(df["yday"], return_inverse=True)
+        tod_unique, tod_codes = np.unique(df["tod"], return_inverse=True)
+        wts_yday = np.stack(
+            [_vonmises_weights(d, yday_unique, 365.25, self.bw_annual) for d in yday]
+        )
+
+        # sort X once, codes are the ranks of the distinct values, -1 if missing
+        value_codes, values = pd.factorize(np.asarray(X), sort=True)
+
+        # calculate the csp, one job per time-of-day
         parallel = Parallel(n_jobs=self.n_jobs, backend=self.backend)
-
-        def par_csp(x):
-            res = _clearskypower(
-                y=X,
+        csp = parallel(
+            delayed(_clearskypower)(
                 q=self.quantile_prob,
-                tod_i=x[1],
-                doy_i=x[0],
-                tod_vec=df["tod"],
-                doy_vec=df["yday"],
+                tod_i=tod_i,
                 bw_tod=self.bw_diurnal,
-                bw_doy=self.bw_annual,
+                tod_unique=tod_unique,
+                tod_codes=tod_codes,
+                wts_doy=wts_yday,
+                doy_codes=yday_codes,
+                values=values,
+                value_codes=value_codes,
             )
-
-            return res
-
-        # calculate the csp
-        csp = parallel(delayed(par_csp)(name) for name in indx)
-        csp = pd.Series(csp, index=indx, dtype="float64")
+            for tod_i in tod
+        )
+        # rows are time-of-day, transpose to match the order of the grid
+        csp = pd.Series(np.stack(csp).T.ravel(), index=indx, dtype="float64")
         self.clearskypower = csp.sort_index()
 
         return self
@@ -302,39 +314,90 @@ class ClearSky(BaseTransformer):
         return [params1, params2]
 
 
-def _clearskypower(y, q, tod_i, doy_i, tod_vec, doy_vec, bw_tod, bw_doy):
-    """Estimate the clear sky power for a given day-of-year and hour-of-day.
+def _vonmises_weights(x, loc, period, kappa):
+    """Evaluate the von Mises kernel centred at each of loc, at the point x.
 
     Parameters
     ----------
-    y : Series of measurements
-    q : Probability level used for the quantile
-    tod_i : time-of-day of interest in hours
-    doy_i : day-of-year of interest in days
-    tod_vec : Series of time-of-day corresponding to the index of y
-    doy_vec: Series of day-of-year corresponding to the index of y
-    bw_tod : Kappa value used for defining weights for time-of-day
-    bw_doy : Kappa value used for defining weights for day-of-year
+    x : float, point of interest
+    loc : 1D np.ndarray, kernel centres, in the same unit as x
+    period : float, length of one cycle, in the same unit as x
+    kappa : float, bandwidth of the kernel
 
     Returns
     -------
-    csp : float
-        The clear sky power at tod_i and doy_i
+    1D np.ndarray of same length as loc
     """
     from scipy.stats import vonmises
-    from statsmodels.stats.weightstats import DescrStatsW
 
-    wts_tod = vonmises.pdf(
-        x=tod_i * 2 * np.pi / 24, kappa=bw_tod, loc=tod_vec * 2 * np.pi / 24
-    )
-    wts_doy = vonmises.pdf(
-        x=doy_i * 2 * np.pi / 365.25, kappa=bw_doy, loc=doy_vec * 2 * np.pi / 365.25
+    return vonmises.pdf(
+        x=x * 2 * np.pi / period, kappa=kappa, loc=loc * 2 * np.pi / period
     )
 
-    wts = wts_doy * wts_tod
-    wts = wts / wts.sum()
 
-    csp = DescrStatsW(y, weights=wts).quantile(probs=q).values[0]
+def _clearskypower(
+    q,
+    tod_i,
+    bw_tod,
+    tod_unique,
+    tod_codes,
+    wts_doy,
+    doy_codes,
+    values,
+    value_codes,
+):
+    """Estimate the clear sky power at one time-of-day, for all days-of-year.
+
+    Gives the same result as calling ``DescrStatsW(y, weights).quantile(q)`` from
+    ``statsmodels`` for each day-of-year, but sorts y only once.
+
+    Missing values in y count towards the normalisation of the weights,
+    and are ignored otherwise.
+
+    Parameters
+    ----------
+    q : Probability level used for the quantile
+    tod_i : time-of-day of interest in hours
+    bw_tod : Kappa value used for defining weights for time-of-day
+    tod_unique : unique times-of-day in the index of y
+    tod_codes : position in tod_unique, for each element of y
+    wts_doy : 2D array of day-of-year weights, rows are days-of-year of interest,
+        columns are the unique days-of-year in the index of y
+    doy_codes : column of wts_doy, for each element of y
+    values : sorted distinct non-missing values of y
+    value_codes : position in values, for each element of y, -1 if missing
+
+    Returns
+    -------
+    csp : 1D np.ndarray
+        The clear sky power at tod_i, for each row of wts_doy
+    """
+    wts_tod = _vonmises_weights(tod_i, tod_unique, 24, bw_tod)[tod_codes]
+    ties = pd.Categorical.from_codes(value_codes, categories=range(len(values)))
+
+    # handle several days at once for speed, but limit memory use for long series
+    n_days = len(wts_doy)
+    chunk = max(1, _MAX_CHUNK_ELEMENTS // len(value_codes))
+
+    csp = np.empty(n_days)
+    for start in range(0, n_days, chunk):
+        wts = wts_doy[start : start + chunk][:, doy_codes] * wts_tod
+        # row by row, as wts.sum(axis=1) is not guaranteed to round identically
+        wts = wts / np.array([w.sum() for w in wts])[:, None]
+
+        # sum weights over tied values. pandas uses compensated summation here,
+        # which e.g. np.bincount does not, so results would differ by rounding
+        wts = pd.DataFrame(wts.T).groupby(ties, observed=False).sum().to_numpy()
+
+        for i, cum_wts in enumerate(np.cumsum(wts, axis=0).T, start=start):
+            target = q * cum_wts[-1]
+            ix = np.searchsorted(cum_wts, target)
+            res = values[ix : ix + 1].copy()
+            # exact hit, average with the next value. Assigning into the array
+            # casts back to the dtype of y, e.g. truncates for integers
+            if ix < len(values) - 1 and np.abs(target - cum_wts[ix]) < 1e-10:
+                res[0] = (values[ix] + values[ix + 1]) / 2
+            csp[i] = res[0]
 
     return csp
 
